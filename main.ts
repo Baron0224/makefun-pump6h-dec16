@@ -1,60 +1,42 @@
-// Pump.fun 6H Paper Sprint (Dec 16) — precision momentum bot for the
-// agent-fun/replay/v2 protocol. The grader runs `node /bot/main.ts`.
+// Dec 16 pump.fun 6H paper sprint — entry point.
 //
-// The harness sends one hello line, then one batch per slot carrying
-// that slot's chain events, marks and fills. For every batch the bot
-// answers with exactly one reply line holding its orders for that
-// slot; orders fill two slots later and their fills arrive in a later
-// batch. The vendored shim (vendor/makefun-bot.ts, the kit SDK copied
-// byte for byte) owns that wire: it keeps BotState current, calls
-// onBatch once per batch, validates the orders, and writes the reply.
-// All strategy logic lives in strategy.ts; this file only wires the
-// strategy to the shim.
+// The grader executes `node /bot/main.ts`. The harness greets the bot
+// with one hello line, then streams one batch per slot (chain events,
+// marks, fills); each batch gets exactly one reply line of orders,
+// fills land two slots later. vendor/makefun-bot.ts is the kit SDK
+// verbatim: it maintains BotState, invokes onBatch per batch, checks
+// the orders and writes the reply. Trading judgement lives entirely
+// in strategy.ts; this file only connects it.
 //
-// Determinism: the bot is executed twice and the two action logs must
-// match byte for byte, so nothing here reads the clock, the
-// environment or any random source — slot and block_time come from
-// the batches.
+// Two executions of the bot must produce identical action logs, so
+// nothing here touches the wall clock, the environment or a random
+// source: slots and block_time arrive inside the batches.
 
 import { runBot } from './vendor/makefun-bot.ts';
 import { createStrategy, DEFAULT_PARAMS } from './strategy.ts';
 
-// Startup guardrails: refuse to start on parameters that would break
-// the competition's hard caps or make the 20-coin round-trip
-// guardrail unreachable, so a bad edit fails loudly at hello time
-// instead of silently forfeiting the paid places. The bounds mirror
-// competition.yaml: at most 5 open positions (the strategy keeps one
-// slot free for coverage trips), a 50% drawdown ceiling the brake
-// must stay far under, coverage buys at or above the 0.01 SOL
-// round-trip minimum, and an endgame flatten that starts before the
-// 6-hour window closes.
-const params = { ...DEFAULT_PARAMS };
-if (params.maxMainPositions > 4) {
-  throw new Error('maxMainPositions leaves no slot for coverage round trips');
-}
-if (params.maxExposureSol > 2.5) {
-  throw new Error('maxExposureSol leaves too little drawdown headroom');
-}
-if (params.coverageSol < 0.011) {
-  throw new Error('coverage size below the 0.01 SOL round-trip minimum');
-}
-if (params.coverageTarget < 21) {
-  throw new Error('coverage target must clear the 20-coin guardrail with margin');
-}
-if (params.flattenAtSecs >= params.windowSecs) {
-  throw new Error('flatten must start before the window ends');
-}
-if (params.stopRatio <= 0.8 || params.stopRatio >= 1) {
-  throw new Error('stopRatio outside the sane band for a net-of-fees stop');
-}
-if (params.maxExtension > 0.4) {
-  throw new Error('maxExtension too loose for a 6-hour forward window');
-}
-if (params.maxHhi > 0.3) {
-  throw new Error('maxHhi too loose: one wallet could paint the tape');
-}
-if (params.trailGiveBackBanked > params.trailGiveBack) {
-  throw new Error('banked trail must not loosen after banking profit');
+// Refuse to start if an edit ever pushes the parameters past the
+// competition's hard edges: five open positions at most (one slot is
+// always reserved for coverage round trips), the 50% drawdown
+// guardrail (the brake must trip far earlier), the 0.01 SOL minimum
+// round-trip size, the 20-coin coverage requirement, and a flatten
+// that begins before the six-hour window closes. Failing at hello
+// beats silently forfeiting paid places.
+const cfg = { ...DEFAULT_PARAMS };
+const guardrails: [boolean, string][] = [
+  [cfg.maxMomentumPositions <= 4, 'momentum positions would starve coverage trips'],
+  [cfg.maxExposureSol <= 2.5, 'exposure leaves too little drawdown headroom'],
+  [cfg.coverageTradeSol >= 0.011, 'coverage size under the 0.01 SOL round-trip floor'],
+  [cfg.coverageGoal >= 21, 'coverage goal must clear 20 coins with margin'],
+  [cfg.flattenSecs < cfg.windowSecs, 'flatten must start inside the window'],
+  [cfg.stopRatio > 0.8 && cfg.stopRatio < 1, 'stop ratio outside the sane net-of-fees band'],
+  [cfg.maxStretch <= 0.4, 'stretch cap too loose for a forward window'],
+  [cfg.maxBuyerHhi <= 0.3, 'buyer concentration cap too loose'],
+  [cfg.bankedTrailGiveBack <= cfg.trailGiveBack, 'trail must not loosen after banking'],
+  [cfg.fuseSlots >= 5, 'confirmation fuse too short to filter spikes'],
+];
+for (const [holds, complaint] of guardrails) {
+  if (!holds) throw new Error(`guardrail: ${complaint}`);
 }
 
-await runBot(createStrategy(params));
+await runBot(createStrategy(cfg));
